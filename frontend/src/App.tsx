@@ -1,5 +1,5 @@
 import React from 'react';
-import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
+import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { AuthProvider } from './contexts/AuthContext';
 import { ProtectedRoute } from './components/layout/ProtectedRoute';
 import { LandingPage } from './pages/LandingPage';
@@ -7,6 +7,7 @@ import { PortalLoginPage } from './pages/auth/PortalLoginPage';
 import { AdminPortal } from './pages/admin/AdminPortal';
 import { TeacherPortal } from './pages/teachers/TeacherPortal';
 import { StudentPortal } from './pages/students/StudentPortal';
+import { NotFoundPage } from './pages/NotFoundPage';
 
 export function App() {
   return (
@@ -48,7 +49,7 @@ export function App() {
             }
           />
 
-          <Route path="*" element={<Navigate to="/" replace />} />
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </BrowserRouter>
     </AuthProvider>

@@ -1,4 +1,5 @@
-const API_BASE = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
+const rawApiBase = (import.meta.env.VITE_API_BASE_URL as string | undefined) || '/api';
+const API_BASE = rawApiBase.replace(/\/+$/, '');
 
 const TOKEN_KEY = 'sfr_access_token';
 
