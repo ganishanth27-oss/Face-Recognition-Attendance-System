@@ -20,6 +20,7 @@ from app.services.attendance_service import (
     submit_session_records,
 )
 from app.services.auth_service import create_auth_user, login_id_to_synthetic_email
+from app.core.config import get_settings
 from app.services.face_service import get_signed_photo_url
 from app.services.report_service import (
     generate_csv_bytes,
@@ -358,31 +359,89 @@ def delete_or_deactivate_student(
             raise HTTPException(
                 status_code=status.HTTP_409_CONFLICT,
                 detail=(
-                    f"Cannot permanently delete {old['full_name']}: {rec_cnt} attendance record(s) exist. "
-                    "Historical attendance records are retained for academic/audit compliance."
+                    f"Cannot permanently delete {old['full_name']} (Roll: {old['roll_number']}): "
+                    f"{rec_cnt} historical attendance record(s) exist. Historical attendance records "
+                    "are protected for academic and audit integrity."
                 ),
             )
+
+        # Collect student-specific face photo paths in Supabase Storage before DB deletion
+        storage_paths: set[str] = set()
+        if old.get("photo_path"):
+            storage_paths.add(old["photo_path"])
+        try:
+            emb_rows = (
+                db.table("face_embeddings")
+                .select("image_storage_path")
+                .eq("student_id", student_id)
+                .execute()
+                .data
+                or []
+            )
+            for row in emb_rows:
+                if row.get("image_storage_path"):
+                    storage_paths.add(row["image_storage_path"])
+        except Exception:
+            pass
+
+        bucket = get_settings().face_storage_bucket
+        storage_removed = 0
+        try:
+            folder_items = db.storage.from_(bucket).list(student_id) or []
+            for item in folder_items:
+                name = item.get("name") if isinstance(item, dict) else getattr(item, "name", None)
+                if name:
+                    storage_paths.add(f"{student_id}/{name}")
+        except Exception:
+            pass
+        if storage_paths:
+            try:
+                db.storage.from_(bucket).remove(sorted(storage_paths))
+                storage_removed = len(storage_paths)
+            except Exception:
+                pass
+
+        # Delete dependent records in FK-safe order
         db.table("face_embeddings").delete().eq("student_id", student_id).execute()
         db.table("face_profiles").delete().eq("student_id", student_id).execute()
         db.table("student_credentials").delete().eq("student_id", student_id).execute()
-        db.table("students").delete().eq("id", student_id).execute()
+        del_res = db.table("students").delete().eq("id", student_id).execute()
+        if not del_res.data:
+            raise HTTPException(
+                status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+                detail="Database did not confirm deletion of the student record.",
+            )
+
         if old.get("profile_id"):
             try:
                 db.table("profiles").delete().eq("id", old["profile_id"]).execute()
+            except Exception:
+                pass
+            try:
                 db.auth.admin.delete_user(old["profile_id"])
             except Exception:
                 pass
+
         log_deletion_audit(
             actor_profile_id=user.id,
             actor_name=user.full_name,
             actor_role=user.role.value,
             entity_type="student",
             entity_id=student_id,
-            entity_label=f"{old['full_name']} ({old['roll_number']})",
+            entity_label=f"{old['full_name']} (Roll: {old['roll_number']}, Adm: {old['admission_number']})",
             deletion_mode="permanent",
-            details={"class_id": old["class_id"], "section_id": old["section_id"]},
+            details={
+                "class_id": old["class_id"],
+                "section_id": old["section_id"],
+                "storage_files_removed": storage_removed,
+            },
         )
-        return {"message": f"Student '{old['full_name']}' and face profile permanently deleted."}
+        return {
+            "deleted": True,
+            "student_id": student_id,
+            "storage_files_removed": storage_removed,
+            "message": f"Student '{old['full_name']}' (Roll: {old['roll_number']}) and associated face data permanently deleted.",
+        }
 
     db.table("students").update({"is_active": False, "updated_by": user.id}).eq("id", student_id).execute()
     if old.get("profile_id"):

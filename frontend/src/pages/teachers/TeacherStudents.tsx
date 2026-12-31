@@ -3,7 +3,7 @@ import { AlertCircle, Edit2, Plus, ScanFace, Search, Trash2, Users } from 'lucid
 import { Link } from 'react-router-dom';
 import { teacherService } from '../../services/teacherService';
 import type { Student, TeacherAssignment } from '../../types';
-import { Badge, Button, Card, ConfirmModal, EmptyState, Input, LoadingScreen, Modal, Select } from '../../components/ui';
+import { Badge, Button, Card, EmptyState, Input, LoadingScreen, Modal, Select } from '../../components/ui';
 
 const emptyForm = {
   full_name: '',
@@ -27,7 +27,8 @@ export const TeacherStudents: React.FC = () => {
   const [saving, setSaving] = useState(false);
   const [showModal, setShowModal] = useState(false);
   const [editing, setEditing] = useState<Student | null>(null);
-  const [deactivating, setDeactivating] = useState<Student | null>(null);
+  const [deleting, setDeleting] = useState<Student | null>(null);
+  const [confirmChecked, setConfirmChecked] = useState(false);
   const [form, setForm] = useState(emptyForm);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; studentId?: string } | null>(null);
 
@@ -150,17 +151,25 @@ export const TeacherStudents: React.FC = () => {
     }
   };
 
-  const confirmDeactivate = async () => {
-    if (!deactivating) return;
+  const confirmPermanentDelete = async () => {
+    if (!deleting || !confirmChecked || saving) return;
     setSaving(true);
     setFeedback(null);
     try {
-      await teacherService.deactivateStudent(deactivating.id);
-      setFeedback({ type: 'ok', text: `${deactivating.full_name} deactivated safely. Attendance history preserved.` });
-      setDeactivating(null);
+      const res = await teacherService.deactivateStudent(deleting.id, true);
+      setStudents((prev) => prev.filter((st) => st.id !== deleting.id));
+      setFeedback({
+        type: 'ok',
+        text: res?.message || `Student '${deleting.full_name}' permanently deleted.`,
+      });
+      setDeleting(null);
+      setConfirmChecked(false);
       void load();
     } catch (err: any) {
-      setFeedback({ type: 'err', text: err?.message || 'Failed to deactivate student.' });
+      setFeedback({
+        type: 'err',
+        text: err?.message || 'Permanent deletion failed.',
+      });
     } finally {
       setSaving(false);
     }
@@ -288,7 +297,15 @@ export const TeacherStudents: React.FC = () => {
                       <Button variant="ghost" size="sm" title="Edit student" onClick={() => openEdit(s)}>
                         <Edit2 className="h-3.5 w-3.5" />
                       </Button>
-                      <Button variant="ghost" size="sm" title="Deactivate student" onClick={() => setDeactivating(s)}>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        title="Permanently delete student"
+                        onClick={() => {
+                          setDeleting(s);
+                          setConfirmChecked(false);
+                        }}
+                      >
                         <Trash2 className="h-3.5 w-3.5 text-rose-600" />
                       </Button>
                     </td>
@@ -352,16 +369,80 @@ export const TeacherStudents: React.FC = () => {
         </form>
       </Modal>
 
-      <ConfirmModal
-        open={!!deactivating}
-        onClose={() => setDeactivating(null)}
-        onConfirm={() => void confirmDeactivate()}
-        title="Deactivate Student"
-        message={`Are you sure you want to deactivate ${deactivating?.full_name} (Roll: ${deactivating?.roll_number})?`}
-        warning="The student will lose login access, while all attendance history is preserved."
-        confirmLabel="Deactivate Student"
-        loading={saving}
-      />
+      <Modal
+        open={!!deleting}
+        onClose={() => {
+          if (!saving) {
+            setDeleting(null);
+            setConfirmChecked(false);
+          }
+        }}
+        title="Permanently Delete Student"
+        maxWidth="max-w-md"
+      >
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-sm space-y-1">
+            <p className="font-bold text-slate-900">{deleting?.full_name}</p>
+            <p className="text-xs text-slate-600 font-mono">
+              Roll / Register No: {deleting?.roll_number}
+            </p>
+            <p className="text-xs text-slate-600 font-mono">
+              Admission No: {deleting?.admission_number}
+            </p>
+            {deleting && !deleting.is_active && (
+              <div className="pt-1">
+                <Badge tone="rose">Currently Inactive</Badge>
+              </div>
+            )}
+          </div>
+
+          <div className="rounded-lg bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800 space-y-1">
+            <p className="font-semibold">Warning: This action cannot be undone.</p>
+            <p>
+              This permanently removes the student profile, login credentials, encrypted face
+              embeddings, and stored face images. Students with historical attendance records are
+              automatically protected and cannot be deleted by faculty.
+            </p>
+          </div>
+
+          <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+            <input
+              type="checkbox"
+              checked={confirmChecked}
+              onChange={(e) => setConfirmChecked(e.target.checked)}
+              disabled={saving}
+              className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+            />
+            <span>
+              I confirm that I want to permanently delete <strong>{deleting?.full_name}</strong> and
+              understand this cannot be reversed.
+            </span>
+          </label>
+
+          <div className="flex justify-end gap-2 pt-2">
+            <Button
+              type="button"
+              variant="secondary"
+              disabled={saving}
+              onClick={() => {
+                setDeleting(null);
+                setConfirmChecked(false);
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              variant="danger"
+              disabled={!confirmChecked}
+              loading={saving}
+              onClick={() => void confirmPermanentDelete()}
+            >
+              Permanently Delete
+            </Button>
+          </div>
+        </div>
+      </Modal>
     </div>
   );
 };
