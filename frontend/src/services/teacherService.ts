@@ -1,4 +1,4 @@
-import { apiFetch } from './api';
+import { apiDownload, apiFetch } from './api';
 import type {
   ActivityLog,
   AttendanceSession,
@@ -48,8 +48,52 @@ export const teacherService = {
       body: JSON.stringify(data),
     }),
 
-  deactivateStudent: (id: string) =>
-    apiFetch(`/teachers/students/${id}`, { method: 'DELETE' }),
+  deactivateStudent: (id: string, hardDelete = false) =>
+    apiFetch<{ message: string }>(`/teachers/students/${id}?hard_delete=${hardDelete}`, { method: 'DELETE' }),
+
+  exportAttendance: (
+    params: {
+      format: 'xlsx' | 'csv' | 'pdf';
+      class_id?: string;
+      section_id?: string;
+      start_date?: string;
+      end_date?: string;
+      status?: string;
+      student_id?: string;
+    }
+  ) => {
+    const qs = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v) qs.set(k, v);
+    });
+    return apiDownload(
+      `/teachers/export?${qs.toString()}`,
+      `faculty_attendance_${params.start_date || 'report'}.${params.format}`
+    );
+  },
+
+  classroomStart: (data: {
+    session_id: string;
+    class_id: string;
+    section_id: string;
+    subject_id?: string;
+    min_confirm_frames?: number;
+  }) =>
+    apiFetch('/face/classroom/start', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  classroomProcessFrame: (data: { session_id: string; image_base64: string }) =>
+    apiFetch('/face/classroom/process-frame', {
+      method: 'POST',
+      body: JSON.stringify(data),
+    }),
+
+  classroomStatus: (sessionId: string) => apiFetch(`/face/classroom/${sessionId}/status`),
+
+  classroomStop: (sessionId: string) =>
+    apiFetch(`/face/classroom/${sessionId}/stop`, { method: 'POST' }),
 
   startAttendance: (data: {
     class_id: string;

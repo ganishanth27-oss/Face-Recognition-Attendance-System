@@ -1,7 +1,17 @@
+from typing import Optional
+
 from fastapi import APIRouter, Depends, HTTPException
+from pydantic import BaseModel, Field
 
 from app.api.deps import assert_teacher_assigned, require_roles
 from app.database.supabase_client import get_supabase_admin
+from app.face_recognition.classroom_session import (
+    build_session_snapshot,
+    get_classroom_session,
+    process_classroom_frame,
+    start_classroom_session,
+    stop_classroom_session,
+)
 from app.models.domain import RecognitionState, UserRole
 from app.schemas.auth import UserProfile
 from app.schemas.face import DetectFaceRequest, RecognizeFaceRequest, RegisterFaceRequest
@@ -19,6 +29,19 @@ router = APIRouter(
     tags=["Face Recognition"],
     dependencies=[Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN]))],
 )
+
+
+class ClassroomStartRequest(BaseModel):
+    session_id: str
+    class_id: str
+    section_id: str
+    subject_id: Optional[str] = None
+    min_confirm_frames: int = Field(default=2, ge=1, le=5)
+
+
+class ClassroomFrameRequest(BaseModel):
+    session_id: str
+    image_base64: str
 
 
 @router.get("/model-info")
@@ -99,7 +122,6 @@ def recognize_face(
         images_base64=req.images_base64,
     )
 
-    # Optionally mark attendance ONLY when state is RECOGNIZED (high confidence) and session_id given
     if (
         req.auto_mark
         and req.session_id
@@ -136,3 +158,79 @@ def recognize_face(
                 result["marked_status"] = existing.data[0]["status"]
 
     return result
+
+
+# -----------------------------------------------------------------------------
+# WHOLE-CLASS AUTOMATIC MULTI-FACE RECOGNITION (ByteTrack-style tracking)
+# -----------------------------------------------------------------------------
+@router.post("/classroom/start")
+def classroom_start(
+    req: ClassroomStartRequest,
+    user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
+):
+    assert_teacher_assigned(user, req.class_id, req.section_id)
+    db = get_supabase_admin()
+    ses = (
+        db.table("attendance_sessions")
+        .select("id, status, class_id, section_id")
+        .eq("id", req.session_id)
+        .limit(1)
+        .execute()
+    )
+    if not ses.data:
+        raise HTTPException(status_code=404, detail="Attendance session not found.")
+    if ses.data[0]["status"] in ("completed", "locked"):
+        raise HTTPException(status_code=409, detail="This attendance session is already completed and locked.")
+    return start_classroom_session(
+        session_id=req.session_id,
+        class_id=req.class_id,
+        section_id=req.section_id,
+        teacher_profile_id=user.id,
+        subject_id=req.subject_id,
+        min_confirm_frames=req.min_confirm_frames,
+    )
+
+
+@router.post("/classroom/process-frame")
+def classroom_process_frame(
+    req: ClassroomFrameRequest,
+    user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
+):
+    cs = get_classroom_session(req.session_id)
+    if not cs:
+        raise HTTPException(
+            status_code=404,
+            detail="Classroom recognition session not found. Click Start Class Attendance first.",
+        )
+    assert_teacher_assigned(user, cs.class_id, cs.section_id)
+    try:
+        return process_classroom_frame(req.session_id, req.image_base64)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@router.get("/classroom/{session_id}/status")
+def classroom_status(
+    session_id: str,
+    user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
+):
+    cs = get_classroom_session(session_id)
+    if not cs:
+        raise HTTPException(status_code=404, detail="Classroom recognition session not found.")
+    assert_teacher_assigned(user, cs.class_id, cs.section_id)
+    return build_session_snapshot(cs)
+
+
+@router.post("/classroom/{session_id}/stop")
+def classroom_stop(
+    session_id: str,
+    user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
+):
+    cs = get_classroom_session(session_id)
+    if not cs:
+        raise HTTPException(status_code=404, detail="Classroom recognition session not found.")
+    assert_teacher_assigned(user, cs.class_id, cs.section_id)
+    snap = stop_classroom_session(session_id)
+    if not snap:
+        raise HTTPException(status_code=404, detail="Classroom recognition session not found.")
+    return snap

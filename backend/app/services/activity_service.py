@@ -73,3 +73,38 @@ def log_activity(
             ).execute()
     except Exception as exc:
         logger.warning("Failed to record activity log '%s': %s", action, exc)
+
+
+def log_deletion_audit(
+    actor_profile_id: str,
+    actor_name: str,
+    actor_role: str,
+    entity_type: str,
+    entity_id: Optional[str],
+    entity_label: str,
+    deletion_mode: str = "permanent",
+    details: Optional[Dict[str, Any]] = None,
+) -> None:
+    """Record a permanent deletion or archival event in deletion_audit_logs (or fallback to activity log)."""
+    try:
+        db = get_supabase_admin()
+        db.table("deletion_audit_logs").insert(
+            {
+                "actor_profile_id": actor_profile_id,
+                "actor_name": actor_name,
+                "actor_role": actor_role,
+                "entity_type": entity_type,
+                "entity_id": entity_id,
+                "entity_label": entity_label,
+                "deletion_mode": deletion_mode,
+                "details": details,
+            }
+        ).execute()
+    except Exception:
+        log_activity(
+            action=f"{deletion_mode}_delete_{entity_type}",
+            actor_profile_id=actor_profile_id,
+            actor_name=actor_name,
+            new_value={"entity_id": entity_id, "entity_label": entity_label, **(details or {})},
+            notify_admin=False,
+        )

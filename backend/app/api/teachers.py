@@ -1,7 +1,7 @@
-from datetime import date
+from datetime import date, timedelta
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
 
 from app.api.deps import assert_teacher_assigned, require_roles
 from app.database.supabase_client import get_supabase_admin
@@ -13,7 +13,7 @@ from app.schemas.attendance import (
 )
 from app.schemas.auth import UserProfile
 from app.schemas.teacher import StudentCreate, StudentUpdate
-from app.services.activity_service import log_activity
+from app.services.activity_service import log_activity, log_deletion_audit
 from app.services.attendance_service import (
     apply_manual_correction,
     start_or_get_session,
@@ -21,6 +21,11 @@ from app.services.attendance_service import (
 )
 from app.services.auth_service import create_auth_user, login_id_to_synthetic_email
 from app.services.face_service import get_signed_photo_url
+from app.services.report_service import (
+    generate_csv_bytes,
+    generate_excel_bytes,
+    generate_pdf_bytes,
+)
 
 router = APIRouter(
     prefix="/teachers",
@@ -328,8 +333,9 @@ def update_student(
 
 
 @router.delete("/students/{student_id}")
-def deactivate_student(
+def delete_or_deactivate_student(
     student_id: str,
+    hard_delete: bool = False,
     user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
 ):
     db = get_supabase_admin()
@@ -339,21 +345,60 @@ def deactivate_student(
     old = existing_res.data[0]
     assert_teacher_assigned(user, old["class_id"], old["section_id"])
 
+    if hard_delete:
+        rec_cnt = (
+            db.table("attendance_records")
+            .select("id", count="exact")
+            .eq("student_id", student_id)
+            .execute()
+            .count
+            or 0
+        )
+        if rec_cnt > 0:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=(
+                    f"Cannot permanently delete {old['full_name']}: {rec_cnt} attendance record(s) exist. "
+                    "Historical attendance records are retained for academic/audit compliance."
+                ),
+            )
+        db.table("face_embeddings").delete().eq("student_id", student_id).execute()
+        db.table("face_profiles").delete().eq("student_id", student_id).execute()
+        db.table("student_credentials").delete().eq("student_id", student_id).execute()
+        db.table("students").delete().eq("id", student_id).execute()
+        if old.get("profile_id"):
+            try:
+                db.table("profiles").delete().eq("id", old["profile_id"]).execute()
+                db.auth.admin.delete_user(old["profile_id"])
+            except Exception:
+                pass
+        log_deletion_audit(
+            actor_profile_id=user.id,
+            actor_name=user.full_name,
+            actor_role=user.role.value,
+            entity_type="student",
+            entity_id=student_id,
+            entity_label=f"{old['full_name']} ({old['roll_number']})",
+            deletion_mode="permanent",
+            details={"class_id": old["class_id"], "section_id": old["section_id"]},
+        )
+        return {"message": f"Student '{old['full_name']}' and face profile permanently deleted."}
+
     db.table("students").update({"is_active": False, "updated_by": user.id}).eq("id", student_id).execute()
     if old.get("profile_id"):
         db.table("profiles").update({"is_active": False}).eq("id", old["profile_id"]).execute()
 
-    log_activity(
-        action="deactivate_student",
+    log_deletion_audit(
         actor_profile_id=user.id,
         actor_name=user.full_name,
-        teacher_id=user.teacher_id,
-        student_id=student_id,
-        student_name=old["full_name"],
-        class_id=old["class_id"],
-        section_id=old["section_id"],
+        actor_role=user.role.value,
+        entity_type="student",
+        entity_id=student_id,
+        entity_label=f"{old['full_name']} ({old['roll_number']})",
+        deletion_mode="deactivated",
+        details={"class_id": old["class_id"], "section_id": old["section_id"]},
     )
-    return {"message": "Student deactivated."}
+    return {"message": f"Student '{old['full_name']}' removed from active roster (attendance history retained)."}
 
 
 @router.post("/attendance/start")
@@ -481,3 +526,153 @@ def get_session_detail(
         or []
     )
     return {"session": session, "records": records}
+
+
+# -----------------------------------------------------------------------------
+# TEACHER ATTENDANCE EXPORT (Excel .xlsx, CSV .csv, PDF .pdf)
+# -----------------------------------------------------------------------------
+@router.get("/export")
+def export_teacher_attendance(
+    export_format: str = Query("xlsx", alias="format", pattern="^(xlsx|csv|pdf)$"),
+    class_id: Optional[str] = None,
+    section_id: Optional[str] = None,
+    start_date: Optional[str] = None,
+    end_date: Optional[str] = None,
+    status_filter: Optional[str] = Query(None, alias="status"),
+    student_id: Optional[str] = None,
+    user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
+):
+    db = get_supabase_admin()
+    today = date.today()
+    s_date = start_date or (today - timedelta(days=30)).isoformat()
+    e_date = end_date or today.isoformat()
+
+    # Enforce strict RBAC scoping for teachers
+    allowed_pairs = None
+    if user.role == UserRole.TEACHER:
+        assignments = _get_teacher_assignments(user.teacher_id or "")
+        allowed_pairs = {(a["class_id"], a["section_id"]) for a in assignments}
+        if class_id and section_id and (class_id, section_id) not in allowed_pairs:
+            raise HTTPException(status_code=403, detail="You are not authorized to export attendance for this course/section.")
+        if not allowed_pairs:
+            raise HTTPException(status_code=403, detail="No courses or sections are assigned to your faculty account.")
+
+    q = (
+        db.table("attendance_records")
+        .select(
+            "attendance_date, status, verification_method, confidence_score, is_manually_modified, "
+            "class_id, section_id, student_id, "
+            "students(full_name, roll_number), classes(name), sections(name), attendance_stages(name)"
+        )
+        .gte("attendance_date", s_date)
+        .lte("attendance_date", e_date)
+        .order("attendance_date", desc=True)
+    )
+    if class_id:
+        q = q.eq("class_id", class_id)
+    if section_id:
+        q = q.eq("section_id", section_id)
+    if student_id:
+        q = q.eq("student_id", student_id)
+    if status_filter:
+        q = q.eq("status", status_filter)
+
+    rows_raw = q.execute().data or []
+    if allowed_pairs is not None:
+        rows_raw = [r for r in rows_raw if (r.get("class_id"), r.get("section_id")) in allowed_pairs]
+
+    # Build student-wise summary sheet
+    by_student: dict = {}
+    for r in rows_raw:
+        sid = r.get("student_id")
+        if not sid:
+            continue
+        stu = r.get("students") or {}
+        entry = by_student.setdefault(
+            sid,
+            {
+                "roll": stu.get("roll_number", ""),
+                "name": stu.get("full_name", ""),
+                "course": (r.get("classes") or {}).get("name", ""),
+                "section": (r.get("sections") or {}).get("name", ""),
+                "total": 0,
+                "present": 0,
+                "absent": 0,
+                "late": 0,
+                "excused": 0,
+            },
+        )
+        st_val = r.get("status", "")
+        if st_val in ("present", "late", "absent", "excused"):
+            entry["total"] += 1
+        if st_val in ("present", "late"):
+            entry["present"] += 1
+        if st_val == "late":
+            entry["late"] += 1
+        if st_val == "absent":
+            entry["absent"] += 1
+        if st_val == "excused":
+            entry["excused"] += 1
+
+    summary_headers = ["Register No", "Student Name", "Course/Sem", "Section", "Total Conducted", "Present", "Absent", "Late", "Attendance %"]
+    summary_rows = []
+    for e in sorted(by_student.values(), key=lambda x: str(x["roll"])):
+        denom = e["present"] + e["absent"]
+        pct = round((e["present"] / denom) * 100, 1) if denom > 0 else 0.0
+        summary_rows.append([e["roll"], e["name"], e["course"], e["section"], e["total"], e["present"], e["absent"], e["late"], f"{pct}%"])
+
+    detail_headers = ["Date", "Session", "Course/Sem", "Section", "Register No", "Student Name", "Status", "Method", "Modified"]
+    detail_rows = [
+        [
+            r.get("attendance_date", ""),
+            (r.get("attendance_stages") or {}).get("name", ""),
+            (r.get("classes") or {}).get("name", ""),
+            (r.get("sections") or {}).get("name", ""),
+            (r.get("students") or {}).get("roll_number", ""),
+            (r.get("students") or {}).get("full_name", ""),
+            r.get("status", ""),
+            r.get("verification_method", ""),
+            "Yes" if r.get("is_manually_modified") else "No",
+        ]
+        for r in rows_raw
+    ]
+
+    if export_format == "csv":
+        data = generate_csv_bytes(detail_headers, detail_rows)
+        return Response(
+            content=data,
+            media_type="text/csv",
+            headers={"Content-Disposition": f'attachment; filename="faculty_attendance_{s_date}_{e_date}.csv"'},
+        )
+    if export_format == "xlsx":
+        data = generate_excel_bytes(
+            title="Smart Face Recognition College Attendance Report",
+            metadata=[
+                ("Faculty", user.full_name),
+                ("Period", f"{s_date} to {e_date}"),
+                ("Total Records", str(len(detail_rows))),
+                ("Students Covered", str(len(summary_rows))),
+            ],
+            headers=detail_headers,
+            rows=detail_rows,
+            summary_headers=summary_headers,
+            summary_rows=summary_rows,
+        )
+        return Response(
+            content=data,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f'attachment; filename="faculty_attendance_{s_date}_{e_date}.xlsx"'},
+        )
+
+    data = generate_pdf_bytes(
+        title="College Attendance Report (Faculty Export)",
+        subtitle=f"Faculty: {user.full_name} | Period: {s_date} to {e_date}",
+        meta_lines=[f"Students: {len(summary_rows)} | Session Records: {len(detail_rows)}"],
+        headers=summary_headers,
+        rows=[[str(v) for v in r] for r in summary_rows] or [["—", "No records found", "", "", "0", "0", "0", "0", "0%"]],
+    )
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="faculty_attendance_{s_date}_{e_date}.pdf"'},
+    )
