@@ -29,6 +29,7 @@ export const TeacherStudents: React.FC = () => {
   const [editing, setEditing] = useState<Student | null>(null);
   const [deleting, setDeleting] = useState<Student | null>(null);
   const [confirmChecked, setConfirmChecked] = useState(false);
+  const [deleteBlockedReason, setDeleteBlockedReason] = useState<string | null>(null);
   const [form, setForm] = useState(emptyForm);
   const [feedback, setFeedback] = useState<{ type: 'ok' | 'err'; text: string; studentId?: string } | null>(null);
 
@@ -155,6 +156,7 @@ export const TeacherStudents: React.FC = () => {
     if (!deleting || !confirmChecked || saving) return;
     setSaving(true);
     setFeedback(null);
+    setDeleteBlockedReason(null);
     try {
       const res = await teacherService.deactivateStudent(deleting.id, true);
       setStudents((prev) => prev.filter((st) => st.id !== deleting.id));
@@ -166,9 +168,44 @@ export const TeacherStudents: React.FC = () => {
       setConfirmChecked(false);
       void load();
     } catch (err: any) {
+      if (err?.status === 409) {
+        // Keep modal open and offer explicit Archive Student option
+        setDeleteBlockedReason(
+          err?.message ||
+            'Historical attendance records exist for this student and are protected for academic and audit integrity.'
+        );
+      } else {
+        setFeedback({
+          type: 'err',
+          text: err?.message || 'Permanent deletion failed.',
+        });
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const confirmArchiveStudent = async () => {
+    if (!deleting || saving) return;
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = await teacherService.deactivateStudent(deleting.id, false);
+      setStudents((prev) => prev.filter((st) => st.id !== deleting.id));
+      setFeedback({
+        type: 'ok',
+        text:
+          res?.message ||
+          `Student '${deleting.full_name}' archived. All attendance history, reports, and biometrics are preserved.`,
+      });
+      setDeleting(null);
+      setConfirmChecked(false);
+      setDeleteBlockedReason(null);
+      void load();
+    } catch (err: any) {
       setFeedback({
         type: 'err',
-        text: err?.message || 'Permanent deletion failed.',
+        text: err?.message || 'Failed to archive student.',
       });
     } finally {
       setSaving(false);
@@ -304,6 +341,7 @@ export const TeacherStudents: React.FC = () => {
                         onClick={() => {
                           setDeleting(s);
                           setConfirmChecked(false);
+                          setDeleteBlockedReason(null);
                         }}
                       >
                         <Trash2 className="h-3.5 w-3.5 text-rose-600" />
@@ -375,9 +413,10 @@ export const TeacherStudents: React.FC = () => {
           if (!saving) {
             setDeleting(null);
             setConfirmChecked(false);
+            setDeleteBlockedReason(null);
           }
         }}
-        title="Permanently Delete Student"
+        title={deleteBlockedReason ? 'Permanent Deletion Blocked' : 'Permanently Delete Student'}
         maxWidth="max-w-md"
       >
         <div className="space-y-4">
@@ -391,56 +430,101 @@ export const TeacherStudents: React.FC = () => {
             </p>
             {deleting && !deleting.is_active && (
               <div className="pt-1">
-                <Badge tone="rose">Currently Inactive</Badge>
+                <Badge tone="rose">Currently Inactive / Archived</Badge>
               </div>
             )}
           </div>
 
-          <div className="rounded-lg bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800 space-y-1">
-            <p className="font-semibold">Warning: This action cannot be undone.</p>
-            <p>
-              This permanently removes the student profile, login credentials, encrypted face
-              embeddings, and stored face images. Students with historical attendance records are
-              automatically protected and cannot be deleted by faculty.
-            </p>
-          </div>
+          {deleteBlockedReason ? (
+            <>
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3.5 py-3 text-xs text-amber-900 space-y-1.5">
+                <p className="font-semibold">Why permanent deletion is unavailable:</p>
+                <p>{deleteBlockedReason}</p>
+              </div>
 
-          <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
-            <input
-              type="checkbox"
-              checked={confirmChecked}
-              onChange={(e) => setConfirmChecked(e.target.checked)}
-              disabled={saving}
-              className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-            />
-            <span>
-              I confirm that I want to permanently delete <strong>{deleting?.full_name}</strong> and
-              understand this cannot be reversed.
-            </span>
-          </label>
+              <div className="rounded-lg bg-slate-50 border border-slate-200 px-3.5 py-3 text-xs text-slate-700 space-y-1">
+                <p className="font-semibold text-slate-900">Recommended Alternative: Archive Student</p>
+                <ul className="list-disc pl-4 space-y-0.5">
+                  <li>Removes the student from the default active student list.</li>
+                  <li>Excludes the student from new attendance sessions.</li>
+                  <li>Preserves all attendance history, reports, audit logs, and biometric data.</li>
+                  <li>Allows authorized Administrators to restore the student later.</li>
+                </ul>
+              </div>
 
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              type="button"
-              variant="secondary"
-              disabled={saving}
-              onClick={() => {
-                setDeleting(null);
-                setConfirmChecked(false);
-              }}
-            >
-              Cancel
-            </Button>
-            <Button
-              type="button"
-              variant="danger"
-              disabled={!confirmChecked}
-              loading={saving}
-              onClick={() => void confirmPermanentDelete()}
-            >
-              Permanently Delete
-            </Button>
-          </div>
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={saving}
+                  onClick={() => {
+                    setDeleting(null);
+                    setConfirmChecked(false);
+                    setDeleteBlockedReason(null);
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  className="bg-amber-600 hover:bg-amber-700 text-white"
+                  loading={saving}
+                  onClick={() => void confirmArchiveStudent()}
+                >
+                  Archive Student
+                </Button>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="rounded-lg bg-rose-50 border border-rose-200 px-3.5 py-2.5 text-xs text-rose-800 space-y-1">
+                <p className="font-semibold">Warning: This action cannot be undone.</p>
+                <p>
+                  This permanently removes the student profile, login credentials, encrypted face
+                  embeddings, and stored face images. Students with historical attendance records are
+                  automatically protected and cannot be deleted by faculty.
+                </p>
+              </div>
+
+              <label className="flex items-start gap-2.5 text-xs text-slate-700 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={confirmChecked}
+                  onChange={(e) => setConfirmChecked(e.target.checked)}
+                  disabled={saving}
+                  className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                />
+                <span>
+                  I confirm that I want to permanently delete <strong>{deleting?.full_name}</strong> and
+                  understand this cannot be reversed.
+                </span>
+              </label>
+
+              <div className="flex justify-end gap-2 pt-2">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  disabled={saving}
+                  onClick={() => {
+                    setDeleting(null);
+                    setConfirmChecked(false);
+                    setDeleteBlockedReason(null);
+                  }}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  variant="danger"
+                  disabled={!confirmChecked}
+                  loading={saving}
+                  onClick={() => void confirmPermanentDelete()}
+                >
+                  Permanently Delete
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       </Modal>
     </div>

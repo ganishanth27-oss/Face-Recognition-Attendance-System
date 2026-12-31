@@ -105,6 +105,10 @@ export const adminService = {
     apiFetch(`/admin/students/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteStudent: (id: string, hardDelete = false) =>
     apiFetch(`/admin/students/${id}?hard_delete=${hardDelete}`, { method: 'DELETE' }),
+  listArchivedStudents: () =>
+    apiFetch<{ students: Student[] }>('/admin/students/archived'),
+  restoreStudent: (id: string) =>
+    apiFetch<{ restored: boolean; message: string }>(`/admin/students/${id}/restore`, { method: 'POST' }),
 
   monitorAttendance: (params?: { attendance_date?: string; class_id?: string; section_id?: string }) => {
     const qs = new URLSearchParams();

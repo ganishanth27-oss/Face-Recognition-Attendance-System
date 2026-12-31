@@ -131,6 +131,7 @@ def list_my_students(
     class_id: Optional[str] = None,
     section_id: Optional[str] = None,
     search: Optional[str] = None,
+    include_archived: bool = False,
     user: UserProfile = Depends(require_roles([UserRole.TEACHER, UserRole.ADMIN])),
 ):
     db = get_supabase_admin()
@@ -145,6 +146,8 @@ def list_my_students(
         allowed_pairs = None
 
     query = db.table("students").select("*, classes(name), sections(name)").order("roll_number")
+    if not include_archived:
+        query = query.eq("is_active", True)
     if class_id:
         query = query.eq("class_id", class_id)
     if section_id:
@@ -453,11 +456,18 @@ def delete_or_deactivate_student(
         actor_role=user.role.value,
         entity_type="student",
         entity_id=student_id,
-        entity_label=f"{old['full_name']} ({old['roll_number']})",
-        deletion_mode="deactivated",
-        details={"class_id": old["class_id"], "section_id": old["section_id"]},
+        entity_label=f"{old['full_name']} (Roll: {old['roll_number']}, Adm: {old['admission_number']})",
+        deletion_mode="archived",
+        details={"class_id": old["class_id"], "section_id": old["section_id"], "biometrics_retained": True},
     )
-    return {"message": f"Student '{old['full_name']}' removed from active roster (attendance history retained)."}
+    return {
+        "archived": True,
+        "student_id": student_id,
+        "message": (
+            f"Student '{old['full_name']}' has been archived and removed from the active roster. "
+            "All attendance records, reports, audit logs, and biometric data are preserved for restoration."
+        ),
+    }
 
 
 @router.post("/attendance/start")

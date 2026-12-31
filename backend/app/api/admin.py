@@ -24,7 +24,7 @@ from app.schemas.admin import (
 )
 from app.schemas.auth import UserProfile
 from app.schemas.teacher import StudentUpdate
-from app.services.activity_service import log_activity
+from app.services.activity_service import log_activity, log_deletion_audit
 from app.services.auth_service import create_auth_user, reset_auth_user_password
 from app.services.face_service import get_signed_photo_url
 from app.services.report_service import generate_csv_bytes, generate_pdf_bytes
@@ -751,10 +751,61 @@ def admin_delete_student(
         student_name=student["full_name"],
         class_id=student["class_id"],
         section_id=student["section_id"],
-        reason="Deactivated by College Administrator",
+        reason="Archived by College Administrator",
         notify_admin=False,
     )
-    return {"message": f"Student '{student['full_name']}' deactivated safely. Attendance history preserved."}
+    return {"archived": True, "message": f"Student '{student['full_name']}' archived safely. Attendance history preserved."}
+
+
+@router.get("/students/archived")
+def list_archived_students():
+    db = get_supabase_admin()
+    rows = (
+        db.table("students")
+        .select("*, classes(name), sections(name)")
+        .eq("is_active", False)
+        .order("updated_at", desc=True)
+        .execute()
+        .data
+        or []
+    )
+    for st in rows:
+        st["photo_url"] = get_signed_photo_url(st.get("photo_path"))
+    return {"students": rows}
+
+
+@router.post("/students/{student_id}/restore")
+def restore_archived_student(
+    student_id: str,
+    admin: UserProfile = Depends(require_roles([UserRole.ADMIN])),
+):
+    db = get_supabase_admin()
+    existing_res = db.table("students").select("*").eq("id", student_id).limit(1).execute()
+    if not existing_res.data:
+        raise HTTPException(status_code=404, detail="Student not found.")
+    student = existing_res.data[0]
+    if student.get("is_active"):
+        return {"restored": True, "student": student, "message": f"Student '{student['full_name']}' is already active."}
+
+    db.table("students").update({"is_active": True, "updated_by": admin.id}).eq("id", student_id).execute()
+    if student.get("profile_id"):
+        db.table("profiles").update({"is_active": True}).eq("id", student["profile_id"]).execute()
+
+    log_deletion_audit(
+        actor_profile_id=admin.id,
+        actor_name=admin.full_name,
+        actor_role=admin.role.value,
+        entity_type="student",
+        entity_id=student_id,
+        entity_label=f"{student['full_name']} (Roll: {student['roll_number']}, Adm: {student['admission_number']})",
+        deletion_mode="restored",
+        details={"class_id": student["class_id"], "section_id": student["section_id"]},
+    )
+    return {
+        "restored": True,
+        "student_id": student_id,
+        "message": f"Student '{student['full_name']}' restored to active status with all history and biometrics intact.",
+    }
 
 
 # -----------------------------------------------------------------------------
